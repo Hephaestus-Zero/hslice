@@ -21,7 +21,7 @@
 #include <time.h>
 
 #define HSYM_MAGIC   0x4853594DU
-#define IDX_VERSION  1U
+#define IDX_VERSION  2U
 #define ALPHA_BITS   6U
 #define NUM_TRIGRAMS (1U << (ALPHA_BITS * 3U))
 
@@ -108,9 +108,13 @@ static bool load_file_lines(const char *path, FileLines *fl) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > 16 * 1024 * 1024) {
+    if (fstat(fd, &st) != 0 || st.st_size < 0 || st.st_size > 16 * 1024 * 1024) {
         close(fd);
         return false;
+    }
+    if (st.st_size == 0) {
+        close(fd);
+        return true;
     }
     fl->raw_len = (size_t)st.st_size;
     fl->raw = malloc(fl->raw_len + 2);
@@ -169,6 +173,11 @@ static int line_indent(const char *s, bool *is_blank_or_comment, char comment_ch
 /* Find exact [start_line, end_line] (1-based) for symbol starting at def_line (1-based) */
 static void compute_symbol_bounds(const FileLines *fl, SliceLang lang, int def_line,
                                   int *out_start, int *out_end) {
+    if (!fl || fl->count <= 0) {
+        *out_start = 0;
+        *out_end = 0;
+        return;
+    }
     if (def_line < 1) def_line = 1;
     if (def_line > fl->count) def_line = fl->count;
 
@@ -318,7 +327,14 @@ static void compute_symbol_bounds(const FileLines *fl, SliceLang lang, int def_l
 
 static void print_slice(const FileLines *fl, const char *path, int start, int end,
                         const char *tag, int max_lines) {
+    if (!fl || fl->count <= 0) {
+        printf("=== %s:0-0", path);
+        if (tag && tag[0]) printf(" [%s]", tag);
+        printf(" (empty file) ===\n");
+        return;
+    }
     if (start < 1) start = 1;
+    if (start > fl->count) start = fl->count;
     if (end > fl->count) end = fl->count;
     if (end < start) end = start;
 
@@ -406,26 +422,55 @@ static bool open_sym_index(MappedSymIdx *idx, const char *argv0,
         if (stat(idx_path, &st) != 0 || st.st_size < (off_t)sizeof(IndexHeader)) return false;
     }
 
+    if (st.st_size < (off_t)sizeof(IndexHeader)) {
+        if (!need_build) {
+            return open_sym_index(idx, argv0, roots, n_roots, true, quiet_rebuild, did_build_out);
+        }
+        return false;
+    }
     int fd = open(idx_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    size_t map_size = (size_t)st.st_size;
+    void *map = mmap(NULL, map_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (map == MAP_FAILED) return false;
 
     const IndexHeader *hdr = (const IndexHeader *)map;
-    if (hdr->magic != HSYM_MAGIC || hdr->version != IDX_VERSION) {
-        munmap(map, (size_t)st.st_size);
+    bool valid = (hdr->magic == HSYM_MAGIC &&
+                  hdr->version == IDX_VERSION &&
+                  hslice_validate_idx_bounds(map_size, sizeof(IndexHeader),
+                                             NUM_TRIGRAMS * sizeof(TriBucket),
+                                             hdr->num_recs, sizeof(SymRec),
+                                             hdr->postings_len, hdr->str_bytes));
+    const TriBucket *buckets = NULL;
+    const SymRec *syms = NULL;
+    const uint32_t *postings = NULL;
+    const char *strs = NULL;
+    if (valid) {
+        buckets = (const TriBucket *)((const char *)map + sizeof(IndexHeader));
+        syms = (const SymRec *)((const char *)buckets + NUM_TRIGRAMS * sizeof(TriBucket));
+        postings = (const uint32_t *)((const char *)syms + (size_t)hdr->num_recs * sizeof(SymRec));
+        strs = (const char *)postings + (size_t)hdr->postings_len * sizeof(uint32_t);
+        if (hdr->str_bytes > 0 && strs[hdr->str_bytes - 1] != '\0') {
+            valid = false;
+        }
+    }
+    if (!valid) {
+        munmap(map, map_size);
+        if (!need_build) {
+            return open_sym_index(idx, argv0, roots, n_roots, true, quiet_rebuild, did_build_out);
+        }
         return false;
     }
 
     idx->map = map;
-    idx->map_size = (size_t)st.st_size;
+    idx->map_size = map_size;
     idx->built_epoch = hdr->built_epoch;
     idx->hdr = hdr;
-    idx->buckets = (const TriBucket *)((const char *)map + sizeof(IndexHeader));
-    idx->syms = (const SymRec *)((const char *)idx->buckets + NUM_TRIGRAMS * sizeof(TriBucket));
-    idx->postings = (const uint32_t *)((const char *)idx->syms + hdr->num_recs * sizeof(SymRec));
-    idx->strs = (const char *)idx->postings + hdr->postings_len * sizeof(uint32_t);
+    idx->buckets = buckets;
+    idx->syms = syms;
+    idx->postings = postings;
+    idx->strs = strs;
     return true;
 }
 
@@ -436,12 +481,12 @@ static void close_sym_index(MappedSymIdx *idx) {
     memset(idx, 0, sizeof(*idx));
 }
 
-/* Zero-daemon lazy freshness: check `stat().st_mtime > idx->built_epoch` on disk */
+/* Zero-daemon lazy freshness: check nanosecond mtime > idx->built_epoch on disk */
 static bool file_is_stale(const MappedSymIdx *idx, const char *path) {
     if (!idx || !idx->hdr || !path || !path[0]) return false;
     struct stat st;
     if (stat(path, &st) != 0) return true;
-    return ((uint64_t)st.st_mtime > idx->built_epoch);
+    return (hslice_stat_mtime_ns(&st) > idx->built_epoch);
 }
 
 static bool index_has_any_stale_file(const MappedSymIdx *idx) {
@@ -542,12 +587,19 @@ static int find_symbols(const MappedSymIdx *idx, const char *sym_query, const ch
             free(cands);
             return 0;
         }
+        for (int k = 0; k < n_qt; k++) {
+            if ((uint64_t)qoffs[k] + (uint64_t)qlens[k] > idx->hdr->postings_len) {
+                free(cands);
+                return 0;
+            }
+        }
         const uint32_t *base = idx->postings + qoffs[0];
         uint32_t blen = qlens[0];
         size_t cursors[64] = {0};
 
         for (uint32_t i = 0; i < blen; i++) {
             uint32_t id = base[i];
+            if (id >= idx->hdr->num_recs) continue;
             bool ok = true;
             for (int k = 1; k < n_qt; k++) {
                 const uint32_t *lst = idx->postings + qoffs[k];
@@ -558,6 +610,7 @@ static int find_symbols(const MappedSymIdx *idx, const char *sym_query, const ch
             if (!ok) continue;
 
             const SymRec *sr = &idx->syms[id];
+            if (sr->sym_off >= idx->hdr->str_bytes || sr->path_off >= idx->hdr->str_bytes) continue;
             const char *sym = idx->strs + sr->sym_off;
             const char *path = idx->strs + sr->path_off;
             if (file_filter && file_filter[0] && !ci_strstr(path, file_filter)) continue;
@@ -795,9 +848,16 @@ static void slice_enclosing_at_line(const MappedSymIdx *idx, const char *full_pa
         }
     }
 
-    /* Fallback window around target_line */
-    int s_ln = (target_line > 18) ? (target_line - 18) : 1;
-    int e_ln = (target_line + 22 <= fl.count) ? (target_line + 22) : fl.count;
+    if (fl.count <= 0) {
+        print_slice(&fl, full_path, 0, 0, "empty", max_lines);
+        free_file_lines(&fl);
+        return;
+    }
+
+    /* Fallback window around target_line (clamped to valid file line bounds) */
+    int eff_line = (target_line > fl.count) ? fl.count : ((target_line < 1) ? 1 : target_line);
+    int s_ln = (eff_line > 18) ? (eff_line - 18) : 1;
+    int e_ln = (eff_line + 22 <= fl.count) ? (eff_line + 22) : fl.count;
     char tag[64];
     snprintf(tag, sizeof(tag), "context @L%d", target_line);
     print_slice(&fl, full_path, s_ln, e_ln, tag, max_lines);

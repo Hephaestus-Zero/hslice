@@ -1,5 +1,8 @@
 name: ci
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
@@ -36,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run hshield supply-chain & repository trap audit
-        uses: Hephaestus-Zero/hshield@v0.2.0
+        uses: Hephaestus-Zero/hshield@v0.2.1
         with:
           path: .
           scan-artifacts: 'true'

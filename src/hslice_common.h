@@ -19,6 +19,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef O_CLOEXEC
@@ -31,6 +32,48 @@
 
 #define HSLICE_VERSION "0.2.0"
 #define HSLICE_MAX_ROOTS 16
+
+static inline uint64_t hslice_stat_mtime_ns(const struct stat *st) {
+#if defined(__APPLE__)
+    int64_t sec = (int64_t)st->st_mtimespec.tv_sec;
+    int64_t nsec = (int64_t)st->st_mtimespec.tv_nsec;
+#else
+    int64_t sec = (int64_t)st->st_mtim.tv_sec;
+    int64_t nsec = (int64_t)st->st_mtim.tv_nsec;
+#endif
+    if (sec <= 0) return 0ULL;
+    if (nsec < 0) nsec = 0;
+    return (uint64_t)sec * 1000000000ULL + (uint64_t)nsec;
+}
+
+static inline uint64_t hslice_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0 && ts.tv_sec > 0) {
+        return (uint64_t)ts.tv_sec * 1000000000ULL +
+               (uint64_t)(ts.tv_nsec > 0 ? ts.tv_nsec : 0);
+    }
+    time_t now = time(NULL);
+    return (now > 0) ? ((uint64_t)now * 1000000000ULL) : 0ULL;
+}
+
+static inline bool hslice_validate_idx_bounds(size_t map_size, size_t hdr_size,
+                                              size_t buckets_bytes,
+                                              uint32_t num_recs, size_t rec_size,
+                                              uint32_t postings_len, uint32_t str_bytes) {
+    if (map_size < hdr_size) return false;
+    uint64_t total = (uint64_t)hdr_size;
+    if (UINT64_MAX - total < (uint64_t)buckets_bytes) return false;
+    total += (uint64_t)buckets_bytes;
+    uint64_t recs_bytes = (uint64_t)num_recs * (uint64_t)rec_size;
+    if (UINT64_MAX - total < recs_bytes) return false;
+    total += recs_bytes;
+    uint64_t post_bytes = (uint64_t)postings_len * (uint64_t)sizeof(uint32_t);
+    if (UINT64_MAX - total < post_bytes) return false;
+    total += post_bytes;
+    if (UINT64_MAX - total < (uint64_t)str_bytes) return false;
+    total += (uint64_t)str_bytes;
+    return total <= (uint64_t)map_size;
+}
 
 static inline const char *ci_strstr(const char *haystack, const char *needle) {
     if (!haystack || !needle) return NULL;

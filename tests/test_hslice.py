@@ -408,5 +408,137 @@ class TestHSliceEngine(unittest.TestCase):
             self.assertNotEqual(bad_dir.returncode, 0)
 
 
+    def test_07_off_eof_line_range_and_empty_file(self) -> None:
+        with tempfile.TemporaryDirectory() as cache_dir, tempfile.TemporaryDirectory() as repo:
+            root = Path(repo)
+            self._create_sample_repo(root)
+            empty_py = root / "pkg" / "empty.py"
+            empty_py.write_text("", encoding="utf-8")
+            py_file = root / "pkg" / "router.py"
+
+            env = dict(os.environ)
+            env["HSLICE_CACHE_DIR"] = cache_dir
+
+            # Off-EOF single line must clamp safely without crashing
+            r_eof = subprocess.run(
+                [str(HSLICE_BIN), "--root", repo, f"{py_file}:999999"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("context @L999999", r_eof.stdout)
+            self.assertIn("dispatch_worker", r_eof.stdout)
+
+            # Off-EOF explicit range must clamp safely without crashing
+            r_rng = subprocess.run(
+                [str(HSLICE_BIN), "--root", repo, f"{py_file}:999999-1000010"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("[range]", r_rng.stdout)
+
+            # 0-byte empty file skeleton & line slice succeed cleanly
+            r_empty_skel = subprocess.run(
+                [str(HSLICE_BIN), "--root", repo, "-s", str(empty_py)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("SKELETON", r_empty_skel.stdout)
+            self.assertIn("(0 lines)", r_empty_skel.stdout)
+
+            r_empty_line = subprocess.run(
+                [str(HSLICE_BIN), "--root", repo, f"{empty_py}:1"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("(empty file)", r_empty_line.stdout)
+
+    def test_08_corrupt_idx_auto_recovery_and_subsecond_freshness(self) -> None:
+        with tempfile.TemporaryDirectory() as cache_dir, tempfile.TemporaryDirectory() as repo:
+            root = Path(repo)
+            self._create_sample_repo(root)
+            c_file = root / "pkg" / "packet.c"
+            env = dict(os.environ)
+            env["HSLICE_CACHE_DIR"] = cache_dir
+
+            # 1. Initial slice builds hsym_*.idx and hfind_*.idx
+            init = subprocess.run(
+                [str(HSLICE_BIN), "--root", repo, "compute_packet_crc"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            m0 = re.search(r"=== .+?:(\d+)-(\d+) \[fn compute_packet_crc\] ===", init.stdout)
+            self.assertIsNotNone(m0)
+            orig_start = int(m0.group(1))
+
+            subprocess.run(
+                [str(HFIND_BIN), "--root", repo, "packet.c"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+            # 2. Corrupt/truncate all cached .idx files with valid magic but impossible sizes
+            idx_files = list(Path(cache_dir).glob("*.idx"))
+            self.assertGreaterEqual(len(idx_files), 2)
+            for idx_f in idx_files:
+                raw = bytearray(idx_f.read_bytes()[:64])
+                idx_f.write_bytes(bytes(raw))
+
+            # Both hslice and hfind must auto-recover via rebuild without SIGBUS/SEGV
+            rec_s = subprocess.run(
+                [str(HSLICE_BIN), "--root", repo, "compute_packet_crc"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("return acc;", rec_s.stdout)
+
+            rec_f = subprocess.run(
+                [str(HFIND_BIN), "--root", repo, "packet.c"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("packet.c", rec_f.stdout)
+
+            # 3. Sub-second mtime freshness: pin mtime at +100ms, rebuild, then edit + bump to +250ms in SAME second
+            pin_sec = int(time.time()) + 10
+            t1_ns = pin_sec * 1_000_000_000 + 100_000_000
+            t2_ns = pin_sec * 1_000_000_000 + 250_000_000
+            os.utime(c_file, ns=(t1_ns, t1_ns))
+            subprocess.run(
+                [str(HSLICE_BIN), "--root", repo, "--rebuild", "compute_packet_crc"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            c_file.write_text("/* subsec 1 */\n/* subsec 2 */\n/* subsec 3 */\n" + C_FIXTURE, encoding="utf-8")
+            os.utime(c_file, ns=(t2_ns, t2_ns))
+            subsec_res = subprocess.run(
+                [str(HSLICE_BIN), "--root", repo, "compute_packet_crc"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            m1 = re.search(r"=== .+?:(\d+)-(\d+) \[fn compute_packet_crc\] ===", subsec_res.stdout)
+            self.assertIsNotNone(m1)
+            self.assertEqual(int(m1.group(1)), orig_start + 3)
+
+
 if __name__ == "__main__":
     unittest.main()

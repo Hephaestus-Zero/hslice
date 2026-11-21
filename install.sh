@@ -41,18 +41,23 @@ if [ "${HSLICE_FROM_SOURCE:-0}" != "1" ] && [ -n "${TARBALL}" ] && need_cmd curl
     BASE_URL="https://github.com/${REPO}/releases/latest/download"
     if curl -fsSL "${BASE_URL}/${TARBALL}" -o "${tmpdir}/${TARBALL}" 2>/dev/null && \
        curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${tmpdir}/SHA256SUMS" 2>/dev/null; then
+        verified=0
         if need_cmd sha256sum; then
-            (cd "${tmpdir}" && grep "${TARBALL}" SHA256SUMS | sha256sum -c - >/dev/null)
+            (cd "${tmpdir}" && grep -F "  ${TARBALL}" SHA256SUMS | sha256sum -c - >/dev/null) && verified=1
         elif need_cmd shasum; then
-            (cd "${tmpdir}" && grep "${TARBALL}" SHA256SUMS | shasum -a 256 -c - >/dev/null)
+            (cd "${tmpdir}" && grep -F "  ${TARBALL}" SHA256SUMS | shasum -a 256 -c - >/dev/null) && verified=1
+        else
+            echo "Warning: neither sha256sum nor shasum found; refusing unverified binary, falling back to source build." >&2
         fi
-        tar -xzf "${tmpdir}/${TARBALL}" -C "${tmpdir}"
-        mkdir -p "${BINDIR}"
-        install -m 0755 "${tmpdir}/hslice" "${BINDIR}/hslice"
-        install -m 0755 "${tmpdir}/hfind" "${BINDIR}/hfind"
-        ln -sf hfind "${BINDIR}/hsearch"
-        echo "Installed hslice, hfind, and hsearch to ${BINDIR} (verified SHA-256)"
-        exit 0
+        if [ "${verified}" -eq 1 ]; then
+            tar -xzf "${tmpdir}/${TARBALL}" -C "${tmpdir}"
+            mkdir -p "${BINDIR}"
+            install -m 0755 "${tmpdir}/hslice" "${BINDIR}/hslice"
+            install -m 0755 "${tmpdir}/hfind" "${BINDIR}/hfind"
+            ln -sf hfind "${BINDIR}/hsearch"
+            echo "Installed hslice, hfind, and hsearch to ${BINDIR} (verified SHA-256)"
+            exit 0
+        fi
     fi
 fi
 

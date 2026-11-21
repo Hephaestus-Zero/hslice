@@ -21,7 +21,7 @@
 
 #define HFIND_MAGIC 0x48464E44U /* "HFND" */
 #define HSYM_MAGIC  0x4853594DU /* "HSYM" */
-#define IDX_VERSION 1U
+#define IDX_VERSION 2U
 #define ALPHA_BITS  6U
 #define NUM_TRIGRAMS (1U << (ALPHA_BITS * 3U)) /* 262,144 direct-mapped buckets */
 #define MAX_QUERY_TRIS 128
@@ -300,7 +300,7 @@ static int build_path_index(const char *idx_path, char roots[][PATH_MAX], int n_
         .str_bytes = b.strs_len,
         .postings_len = (uint32_t)total_postings,
         .pad = 0,
-        .built_epoch = (uint64_t)time(NULL)
+        .built_epoch = hslice_now_ns()
     };
 
     FILE *out = fdopen(fd, "wb");
@@ -600,8 +600,9 @@ static void scan_source_file(SymBuilder *sb, const char *path, SrcLang lang) {
         close(fd);
         return;
     }
-    if (st.st_mtime > 0 && (uint64_t)st.st_mtime > sb->max_mtime) {
-        sb->max_mtime = (uint64_t)st.st_mtime;
+    uint64_t m_ns = hslice_stat_mtime_ns(&st);
+    if (m_ns > sb->max_mtime) {
+        sb->max_mtime = m_ns;
     }
     size_t sz = (size_t)st.st_size;
     if (sz + 2 > sb->fbuf_cap) {
@@ -753,7 +754,7 @@ static int build_sym_index(const char *idx_path, char roots[][PATH_MAX], int n_r
     int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
 
-    uint64_t built_ep = (uint64_t)time(NULL);
+    uint64_t built_ep = hslice_now_ns();
     if (sb.max_mtime > built_ep) built_ep = sb.max_mtime;
 
     IndexHeader hdr = {
@@ -1051,18 +1052,53 @@ int main(int argc, char **argv) {
         if (stat(idx_path, &st) != 0) return 1;
     }
 
-    int fd = open(idx_path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 1;
-    void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (map == MAP_FAILED) return 1;
-
-    const IndexHeader *hdr = (const IndexHeader *)map;
     uint32_t expected_magic = sym_mode ? HSYM_MAGIC : HFIND_MAGIC;
-    if (hdr->magic != expected_magic || hdr->version != IDX_VERSION) {
-        munmap(map, (size_t)st.st_size);
-        return 1;
+    size_t rec_size = sym_mode ? sizeof(SymRec) : sizeof(FileRec);
+    void *map = MAP_FAILED;
+    size_t map_size = 0;
+    const IndexHeader *hdr = NULL;
+    bool built_now = need_build;
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        bool valid = false;
+        if (stat(idx_path, &st) == 0 && st.st_size >= (off_t)sizeof(IndexHeader)) {
+            int fd = open(idx_path, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                map_size = (size_t)st.st_size;
+                map = mmap(NULL, map_size, PROT_READ, MAP_PRIVATE, fd, 0);
+                close(fd);
+                if (map != MAP_FAILED) {
+                    hdr = (const IndexHeader *)map;
+                    if (hdr->magic == expected_magic &&
+                        hdr->version == IDX_VERSION &&
+                        hslice_validate_idx_bounds(map_size, sizeof(IndexHeader),
+                                                   NUM_TRIGRAMS * sizeof(TriBucket),
+                                                   hdr->num_recs, rec_size,
+                                                   hdr->postings_len, hdr->str_bytes)) {
+                        const char *str_base = (const char *)map + sizeof(IndexHeader) +
+                                               NUM_TRIGRAMS * sizeof(TriBucket) +
+                                               (size_t)hdr->num_recs * rec_size +
+                                               (size_t)hdr->postings_len * sizeof(uint32_t);
+                        if (hdr->str_bytes == 0 || str_base[hdr->str_bytes - 1] == '\0') {
+                            valid = true;
+                        }
+                    }
+                    if (!valid) {
+                        munmap(map, map_size);
+                        map = MAP_FAILED;
+                        hdr = NULL;
+                    }
+                }
+            }
+        }
+        if (valid) break;
+        if (built_now) return 1;
+        built_now = true;
+        int rc = sym_mode ? build_sym_index(idx_path, roots, n_roots, false)
+                          : build_path_index(idx_path, roots, n_roots, false);
+        if (rc != 0) return 1;
     }
+    if (map == MAP_FAILED || !hdr) return 1;
 
     const TriBucket *buckets = (const TriBucket *)((const char *)map + sizeof(IndexHeader));
     if (show_stats) {
@@ -1132,12 +1168,25 @@ int main(int argc, char **argv) {
             munmap(map, (size_t)st.st_size);
             return 0;
         }
+        bool buckets_ok = true;
+        for (int k = 0; k < n_qtris; k++) {
+            if ((uint64_t)qtris[k].off + (uint64_t)qtris[k].len > hdr->postings_len) {
+                buckets_ok = false;
+                break;
+            }
+        }
+        if (!buckets_ok) {
+            free(hits);
+            munmap(map, map_size);
+            return 1;
+        }
         const uint32_t *base_list = postings + qtris[0].off;
         uint32_t base_len = qtris[0].len;
         size_t cursors[MAX_QUERY_TRIS] = {0};
 
         for (uint32_t i = 0; i < base_len; i++) {
             uint32_t cand = base_list[i];
+            if (cand >= hdr->num_recs) continue;
             bool all_match = true;
             for (int k = 1; k < n_qtris; k++) {
                 const uint32_t *lst = postings + qtris[k].off;
@@ -1149,6 +1198,13 @@ int main(int argc, char **argv) {
                 }
             }
             if (all_match) {
+                if (sym_mode) {
+                    if (syms[cand].sym_off >= hdr->str_bytes ||
+                        syms[cand].path_off >= hdr->str_bytes ||
+                        syms[cand].sig_off >= hdr->str_bytes) continue;
+                } else {
+                    if (files[cand].str_off >= hdr->str_bytes) continue;
+                }
                 int sc = sym_mode
                     ? score_symbol(strs + syms[cand].sym_off, syms[cand].sym_len,
                                    strs + syms[cand].path_off, syms[cand].base_off,

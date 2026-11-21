@@ -1,17 +1,21 @@
-CC      ?= cc
-CFLAGS  ?= -std=c11 -O3 -Wall -Wextra -Werror
-PREFIX  ?= /usr/local
-BINDIR  ?= $(PREFIX)/bin
+CC       ?= cc
+CFLAGS   ?= -O3 -Wall -Wextra -Werror
+CPPFLAGS ?=
+LDFLAGS  ?=
+PREFIX   ?= /usr/local
+BINDIR   ?= $(PREFIX)/bin
+
+ALL_CFLAGS := -std=c11 $(CPPFLAGS) $(CFLAGS)
 
 .PHONY: all install uninstall test clean
 
 all: hslice hfind hsearch
 
 hslice: src/hslice.c src/hslice_common.h
-	$(CC) $(CFLAGS) -o $@ src/hslice.c
+	$(CC) $(ALL_CFLAGS) -o $@ src/hslice.c $(LDFLAGS)
 
 hfind: src/hfind.c src/hslice_common.h
-	$(CC) $(CFLAGS) -o $@ src/hfind.c
+	$(CC) $(ALL_CFLAGS) -o $@ src/hfind.c $(LDFLAGS)
 
 hsearch: hfind
 	ln -sf hfind $@

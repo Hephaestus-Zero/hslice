@@ -1,31 +1,49 @@
 ---
 name: hslice
-description: Sub-2ms AST/structural code slicer and trigram search engine (hslice, hfind, hsearch). Use instead of multi-step find/grep/read loops to inspect exact functions, traceback lines, file outlines, and callers in a single call with ~88% fewer context tokens.
+description: Sub-2ms C11 mmap trigram code indexer and structural AST symbol slicer (hslice, hfind, hsearch) that cuts coding agent file-read tokens by ~94%. Use whenever locating files, searching symbols, reading function/class definitions, inspecting stack traces, or tracing callers instead of grep/find/cat/sed.
 ---
 
 # `hslice`: Single-Shot Structural Code Slicer
 
-Replace multi-turn `find -> grep -> read entire file -> grep callers` workflows with one call:
+Replace multi-turn `find -> grep -> read entire file -> grep callers` loops with one deterministic sub-2ms command:
 
-1. **Extract a function, class, or struct by symbol name** (1-shot body + callers):
+## Quick Commands
+
+1. **Single-shot definition + all bounded callers/references (`-96%` tokens)**:
    ```bash
-   hslice -x <symbol>
+   hslice -x <symbol> [dir]
    ```
-2. **Jump straight to an error traceback line's enclosing function**:
+2. **Exact function, class, or struct definition by symbol name (~1.3 ms)**:
    ```bash
-   hslice <path/to/file.py>:<line>
+   hslice <symbol>
    ```
-3. **Read a file's compact structural outline (~90% fewer tokens)**:
+3. **Traceback / error line zoom (returns ONLY the enclosing function/class)**:
+   ```bash
+   hslice <path/to/file>:<line>
+   ```
+4. **Compact structural file outline (`-93%` tokens vs full file read)**:
    ```bash
    hslice -s <path/to/file>
    ```
-4. **Locate files or symbol definitions in <2 ms**:
+5. **Repository token-savings audit receipt**:
+   ```bash
+   hslice --audit [dir]
+   ```
+6. **Zero-copy `mmap` trigram path, symbol, and regex lookups**:
    ```bash
    hfind <path tokens...>
    hsearch <symbol tokens...>
    hsearch -g "<regex>" [dir]
    ```
 
-## Indexing Scope
-- Automatically scopes its mmap trigram index to the enclosing Git repository root (or `$PWD`), stored per-workspace under `$HSLICE_CACHE_DIR` / `$XDG_RUNTIME_DIR/hslice` / `/tmp/hslice-<uid>`.
-- Pass `--root <dir1[:dir2]>` or set `HSLICE_ROOTS` to index custom trees, or `--rebuild` after heavy edits.
+## Installation
+
+- **Homebrew (macOS Apple Silicon & Linux):** `brew install Hephaestus-Zero/tap/hslice`
+- **Quick Binary / Source Script:** `curl -fsSL https://raw.githubusercontent.com/Hephaestus-Zero/hslice/main/install.sh | sh`
+- **Python / `uvx`:** `pip install git+https://github.com/Hephaestus-Zero/hslice.git`
+
+## Workspace Scoping
+
+- Automatically scopes its `262,144`-bucket `mmap` trigram index to the enclosing Git root (or `$PWD`), isolating caches by workspace hash under `$HSLICE_CACHE_DIR`, `$XDG_RUNTIME_DIR/hslice`, or `/tmp/hslice-<uid>`.
+- Pass `--root <dir1[:dir2]>` or `HSLICE_ROOTS` to index external trees, or `--rebuild` after bulk edits.
+- Supports Python (decorators + indentation + triple-quoted docstrings), C, C++, Rust, Go, JavaScript, TypeScript, and Java.
