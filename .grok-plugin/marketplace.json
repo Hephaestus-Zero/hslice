@@ -1,0 +1,20 @@
+{
+  "name": "hephaestus-zero",
+  "description": "Hephaestus-Zero plugins for Grok Build",
+  "owner": {
+    "name": "Hephaestus-Zero"
+  },
+  "plugins": [
+    {
+      "name": "hslice",
+      "description": "Sub-2ms C11 mmap trigram code indexer and structural AST symbol slicer (-94% file-read tokens)",
+      "category": "development",
+      "homepage": "https://github.com/Hephaestus-Zero/hslice",
+      "source": {
+        "source": "url",
+        "url": "https://github.com/Hephaestus-Zero/hslice.git",
+        "ref": "main"
+      }
+    }
+  ]
+}

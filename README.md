@@ -194,6 +194,12 @@ curl -fsSL https://raw.githubusercontent.com/Hephaestus-Zero/hslice/main/integra
      -o ~/.grok/skills/hslice/SKILL.md
    ```
    To share it with a team instead, commit the same file as `.grok/skills/hslice/SKILL.md` in your repository. Grok Build also scans `~/.claude/skills/` by default, so if you already installed the Claude Code skill, Grok picks it up.
+
+   Or install it as a Grok plugin from this repository's marketplace (`.grok-plugin/marketplace.json`):
+   ```bash
+   grok plugin marketplace add Hephaestus-Zero/hslice
+   grok plugin install hslice --trust
+   ```
 3. **Optional: make it a project rule.** Append the drop-in rules to the repository's `AGENTS.md` so Grok prefers `hslice` over `grep` / `cat` on every task, not only when the skill triggers:
    ```bash
    curl -fsSL https://raw.githubusercontent.com/Hephaestus-Zero/hslice/main/integrations/CLAUDE.md >> AGENTS.md
