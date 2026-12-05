@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/Hephaestus-Zero/hslice)](https://github.com/Hephaestus-Zero/hslice/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-`hslice` is a zero-dependency C11 structural code slicer and `mmap` 3-gram index engine (`hslice`, `hfind`, `hsearch`) built for **Claude Code**, **OpenAI Codex**, **Cursor**, **Gemini CLI**, and local terminal workflows. Instead of burning 4 to 6 tool turns running `find`, `grep`, and reading whole 1,000-line files into context, `hslice` extracts the exact symbol definition, enclosing traceback function, structural skeleton, or definition-plus-callers (`-x`) in **one call**, cutting context token consumption by **93% to 96%** at **~1.3 to 2.3 ms** steady-state latency.
+`hslice` is a zero-dependency C11 structural code slicer and `mmap` 3-gram index engine (`hslice`, `hfind`, `hsearch`) built for **Claude Code**, **OpenAI Codex**, **Grok Build**, **Cursor**, **Gemini CLI**, and local terminal workflows. Instead of burning 4 to 6 tool turns running `find`, `grep`, and reading whole 1,000-line files into context, `hslice` extracts the exact symbol definition, enclosing traceback function, structural skeleton, or definition-plus-callers (`-x`) in **one call**, cutting context token consumption by **93% to 96%** at **~1.3 to 2.3 ms** steady-state latency.
 
 ![hslice animated terminal demo](assets/demo.svg)
 
@@ -178,6 +178,33 @@ mkdir -p ~/.claude/skills/hslice
 curl -fsSL https://raw.githubusercontent.com/Hephaestus-Zero/hslice/main/integrations/SKILL.md \
   -o ~/.claude/skills/hslice/SKILL.md
 ```
+
+## Grok Build Setup
+
+[Grok Build](https://github.com/xai-org/grok-build) (the `grok` CLI) loads Agent Skills from `SKILL.md` folders and reads project rules from `AGENTS.md` / `CLAUDE.md`, so `hslice` works with it without any adapter.
+
+1. **Install the binaries** (any option from [Installation](#installation)):
+   ```bash
+   brew install Hephaestus-Zero/tap/hslice
+   ```
+2. **Install the skill for all your projects** (`~/.grok/skills/`):
+   ```bash
+   mkdir -p ~/.grok/skills/hslice
+   curl -fsSL https://raw.githubusercontent.com/Hephaestus-Zero/hslice/main/skills/hslice/SKILL.md \
+     -o ~/.grok/skills/hslice/SKILL.md
+   ```
+   To share it with a team instead, commit the same file as `.grok/skills/hslice/SKILL.md` in your repository. Grok Build also scans `~/.claude/skills/` by default, so if you already installed the Claude Code skill, Grok picks it up.
+3. **Optional: make it a project rule.** Append the drop-in rules to the repository's `AGENTS.md` so Grok prefers `hslice` over `grep` / `cat` on every task, not only when the skill triggers:
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/Hephaestus-Zero/hslice/main/integrations/CLAUDE.md >> AGENTS.md
+   ```
+4. **Check it loaded:**
+   ```bash
+   grok inspect | grep -i hslice
+   ```
+   Inside a session, run `/hslice` to load the skill explicitly, or ask Grok to find a symbol and it invokes the skill on its own.
+
+Repository-level skills (`.grok/skills/`) and `AGENTS.md` load only in trusted folders: grant trust when Grok asks, or start it with `--trust`. The user-level skill in `~/.grok/skills/` needs no trust grant.
 
 ## Architecture & Language Support
 
