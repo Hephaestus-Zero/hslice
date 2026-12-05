@@ -198,7 +198,7 @@ curl -fsSL https://raw.githubusercontent.com/Hephaestus-Zero/hslice/main/integra
    Or install it as a Grok plugin from this repository's marketplace (`.grok-plugin/marketplace.json`):
    ```bash
    grok plugin marketplace add Hephaestus-Zero/hslice
-   grok plugin install hslice --trust
+   grok plugin install hslice@hslice --trust
    ```
 3. **Optional: make it a project rule.** Append the drop-in rules to the repository's `AGENTS.md` so Grok prefers `hslice` over `grep` / `cat` on every task, not only when the skill triggers:
    ```bash
