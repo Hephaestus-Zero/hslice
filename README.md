@@ -8,6 +8,16 @@
 
 ![hslice animated terminal demo](assets/demo.svg)
 
+## Production & Research Usage
+
+`hslice` is maintained by Onur Eşer (B.Sc. Computer Engineering, Bandırma Onyedi Eylül University · [ORCID `0009-0006-1294-8677`](https://orcid.org/0009-0006-1294-8677) · [1-Page Research Dossier](https://hephaestus-zero.github.io/dossier/)). It runs daily in OpenAI Codex, Claude Code, and Gemini CLI sessions on a single laptop (RTX 5070 Ti Laptop GPU, 12 GB VRAM / 32 GB RAM) to navigate C/C++, Python, and Lean 4 codebases without burning context on full-file reads.
+
+Verified outputs built with this toolchain:
+
+- **`S(6) >= 545` and `R_6(3) >= 547` ([`schur-545`](https://github.com/Hephaestus-Zero/schur-545)):** 545-term 6-colour sum-free partition and 8 derived Schur / weak-Schur lower bounds (via published transfer templates), merged into [Leaps in Bounds PR #488](https://github.com/daniel-munro/leaps-in-bounds/pull/488) (`10/10` `Checked construction`, `a4d6508`) and verified offline as a 148,785-edge 6-colouring of `K_546` in the [Ramsey Graph Repository (`3-3-3-3-3-3-546-1`)](https://www.ramseygraphs.org/coloring/3-3-3-3-3-3-546-1) (`[VERIFIED OFFLINE]`, `pcheck.c`). All 10 lower bounds are certified in standalone Lean 4.36.0. The upper bound `S(6) <= 545` remains open, with ongoing Lean/Python obstruction work including merged upstream [PR #1](https://github.com/mysticflounder/schur-numbers-research/pull/1) and [PR #2](https://github.com/mysticflounder/schur-numbers-research/pull/2).
+- **Prescribed-support Schur thresholds ([`schur-thresholds`](https://github.com/Hephaestus-Zero/schur-thresholds)):** Unreviewed preprint resolving Gaiser's Open Question 6.4, disproving Sun's Conjecture 12 (unique exception `(92, 79)`), and proving `WS_20 = 4,770`, with 37 theorems across 7,844 declarations verified in Lean 4.36.0 and replayed in the independent Rust kernel Nanoda (0 errors, CI green).
+- **Companion MIT tools:** [`hshield`](https://github.com/Hephaestus-Zero/hshield) (`v0.3.0`, C11 Linux Landlock ABI v6 sandbox, repo-trap auditor, and zero-import Pickle VM scanner), [`kv-cache-optimizer`](https://github.com/Hephaestus-Zero/kv-cache-optimizer) (`v1.0.0`, KV-cache forensics and `1.21 ms` C11 guard for short-TTL endpoints), and [`hveritas`](https://github.com/Hephaestus-Zero/hveritas) (`v0.1.0`, network-isolated verification harness with held-out oracle vaults).
+
 ## Audit Your Repository in One Command (`hslice --audit`)
 
 Run `hslice --audit .` (or `hslice -A [dir]`) inside any C, C++, Rust, Go, Python, TypeScript, JavaScript, or Java repository to measure exact full-file read tokens versus structural symbol-slice tokens across your codebase:
