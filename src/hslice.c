@@ -10,18 +10,19 @@
  *   6. `hslice -A, --audit [dir]`            -> Shareable repo token-savings receipt
  *
  * Zero-daemon lazy freshness: matched files with `stat().st_mtime > idx->built_epoch`
- * trigger an automatic one-shot index rebuild in single-digit ms.
+ * trigger an automatic one-shot index rebuild in milliseconds.
  *
  * Build: cc -std=c11 -O3 -Wall -Wextra -Werror -o hslice src/hslice.c
  */
 #include "hslice_common.h"
+#include "scan.h"
 #include <dirent.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
 
 #define HSYM_MAGIC   0x4853594DU
-#define IDX_VERSION  2U
+#define IDX_VERSION  3U
 #define ALPHA_BITS   6U
 #define NUM_TRIGRAMS (1U << (ALPHA_BITS * 3U))
 
@@ -56,7 +57,7 @@ static const char *KIND_NAMES[] = {
 
 typedef enum {
     LANG_GENERIC = 0,
-    LANG_PY,
+    LANG_SCAN, /* covered by scan.h */
     LANG_BRACE
 } SliceLang;
 
@@ -65,6 +66,8 @@ typedef struct {
     int count;
     char *raw;
     size_t raw_len;
+    ScanLang scan;
+    DeclVec decls;
 } FileLines;
 
 static inline uint32_t sym6(unsigned char c) {
@@ -87,20 +90,9 @@ static inline uint32_t pack_tri(unsigned char a, unsigned char b, unsigned char 
 }
 
 static SliceLang detect_lang(const char *path) {
+    if (scan_lang(path) != SCAN_NONE) return LANG_SCAN;
     const char *dot = strrchr(path, '.');
-    if (!dot) return LANG_GENERIC;
-    if (strcmp(dot, ".py") == 0 || strcmp(dot, ".pyi") == 0) return LANG_PY;
-    if (strcmp(dot, ".c") == 0 || strcmp(dot, ".h") == 0 ||
-        strcmp(dot, ".cpp") == 0 || strcmp(dot, ".hpp") == 0 ||
-        strcmp(dot, ".cc") == 0 || strcmp(dot, ".cxx") == 0 ||
-        strcmp(dot, ".hxx") == 0 || strcmp(dot, ".rs") == 0 ||
-        strcmp(dot, ".go") == 0 || strcmp(dot, ".ts") == 0 ||
-        strcmp(dot, ".tsx") == 0 || strcmp(dot, ".js") == 0 ||
-        strcmp(dot, ".jsx") == 0 || strcmp(dot, ".mjs") == 0 ||
-        strcmp(dot, ".cjs") == 0 || strcmp(dot, ".java") == 0) {
-        return LANG_BRACE;
-    }
-    return LANG_GENERIC;
+    return (dot && strcmp(dot, ".java") == 0) ? LANG_BRACE : LANG_GENERIC;
 }
 
 static bool load_file_lines(const char *path, FileLines *fl) {
@@ -130,6 +122,9 @@ static bool load_file_lines(const char *path, FileLines *fl) {
         return false;
     }
     fl->raw[rd] = '\0';
+    fl->scan = scan_lang(path);
+    if (fl->scan == SCAN_NONE) fl->scan = scan_lang_shebang(fl->raw, (size_t)rd);
+    scan_decls(fl->scan, fl->raw, (size_t)rd, &fl->decls); /* before the lines are cut apart */
 
     int cap = 256;
     fl->lines = malloc((size_t)cap * sizeof(char *));
@@ -151,26 +146,40 @@ static bool load_file_lines(const char *path, FileLines *fl) {
 }
 
 static void free_file_lines(FileLines *fl) {
+    free(fl->decls.items);
     free(fl->lines);
     free(fl->raw);
     memset(fl, 0, sizeof(*fl));
 }
 
-static int line_indent(const char *s, bool *is_blank_or_comment, char comment_ch) {
-    int col = 0;
-    while (*s == ' ' || *s == '\t') {
-        col += (*s == '\t') ? 4 : 1;
-        s++;
+/* Includes the comments directly above a declaration, at most five lines. */
+static int leading_comments(const FileLines *fl, int first) {
+    int start = first;
+    if (fl->scan == SCAN_LEAN) return start; /* doc comments are already part of it */
+    bool hash = fl->scan == SCAN_PY || fl->scan == SCAN_SH;
+    while (start > 1 && first - start < 5) {
+        const char *prev = fl->lines[start - 2];
+        while (*prev == ' ' || *prev == '\t') prev++;
+        bool comment = hash ? (*prev == '#' && !(start == 2 && prev[1] == '!'))
+                            : (strncmp(prev, "//", 2) == 0 || strncmp(prev, "/*", 2) == 0 || *prev == '*');
+        if (!comment) break;
+        start--;
     }
-    if (*s == '\0' || (comment_ch && *s == comment_ch)) {
-        *is_blank_or_comment = true;
-    } else {
-        *is_blank_or_comment = false;
-    }
-    return col;
+    return start;
 }
 
-/* Find exact [start_line, end_line] (1-based) for symbol starting at def_line (1-based) */
+/* The declaration named on `line`, else the innermost one around it. */
+static const Decl *decl_at(const FileLines *fl, int line) {
+    const Decl *best = NULL;
+    for (int i = 0; i < fl->decls.len; i++) {
+        const Decl *d = &fl->decls.items[i];
+        if (d->def_line == line) return d;
+        if (line < d->start_line || line > d->end_line) continue;
+        if (!best || d->end_line - d->start_line <= best->end_line - best->start_line) best = d;
+    }
+    return best;
+}
+
 static void compute_symbol_bounds(const FileLines *fl, SliceLang lang, int def_line,
                                   int *out_start, int *out_end) {
     if (!fl || fl->count <= 0) {
@@ -184,73 +193,10 @@ static void compute_symbol_bounds(const FileLines *fl, SliceLang lang, int def_l
     int start = def_line;
     int end = def_line;
 
-    if (lang == LANG_PY) {
-        /* Walk upwards for @decorators or adjacent # comments */
-        while (start > 1) {
-            const char *prev = fl->lines[start - 2];
-            while (*prev == ' ' || *prev == '\t') prev++;
-            if (*prev == '@' || (*prev == '#' && (def_line - start) < 4)) {
-                start--;
-            } else {
-                break;
-            }
-        }
-
-        bool dummy = false;
-        int base_indent = line_indent(fl->lines[def_line - 1], &dummy, '#');
-        int paren_depth = 0;
-        bool sig_done = false;
-        int triple_q = 0; /* 0=none, 1=''', 2=""" */
-        int last_nonblank = def_line;
-
-        for (int ln = def_line; ln <= fl->count; ln++) {
-            const char *s = fl->lines[ln - 1];
-            bool blank = false;
-            int ind = line_indent(s, &blank, (triple_q == 0) ? '#' : '\0');
-
-            if (ln > def_line && sig_done && triple_q == 0 && paren_depth <= 0 && !blank) {
-                /* Decorator at <= base_indent starts the NEXT sibling def/class */
-                if (ind <= base_indent) {
-                    break;
-                }
-            }
-
-            /* Scan characters for parens & triple quotes */
-            for (size_t i = 0; s[i]; i++) {
-                if (triple_q != 0) {
-                    char qch = (triple_q == 1) ? '\'' : '"';
-                    if (s[i] == '\\' && s[i + 1]) { i++; continue; }
-                    if (s[i] == qch && s[i + 1] == qch && s[i + 2] == qch) {
-                        triple_q = 0;
-                        i += 2;
-                    }
-                    continue;
-                }
-                if (s[i] == '#') break;
-                if ((s[i] == '\'' || s[i] == '"') && s[i + 1] == s[i] && s[i + 2] == s[i]) {
-                    triple_q = (s[i] == '\'') ? 1 : 2;
-                    i += 2;
-                    continue;
-                }
-                if (s[i] == '\'' || s[i] == '"') {
-                    char q = s[i++];
-                    while (s[i] && s[i] != q) {
-                        if (s[i] == '\\' && s[i + 1]) i++;
-                        i++;
-                    }
-                    if (!s[i]) break;
-                    continue;
-                }
-                if (s[i] == '(' || s[i] == '[' || s[i] == '{') paren_depth++;
-                else if (s[i] == ')' || s[i] == ']' || s[i] == '}') {
-                    if (paren_depth > 0) paren_depth--;
-                } else if (s[i] == ':' && paren_depth == 0) {
-                    sig_done = true;
-                }
-            }
-            if (!blank || triple_q != 0) last_nonblank = ln;
-            end = last_nonblank;
-        }
+    const Decl *d = decl_at(fl, def_line);
+    if (d) {
+        start = leading_comments(fl, d->start_line);
+        end = d->end_line;
     } else if (lang == LANG_BRACE) {
         /* Capture up to 4 preceding doc/attribute/template lines */
         while (start > 1 && (def_line - start) < 5) {
@@ -622,6 +568,12 @@ static int find_symbols(const MappedSymIdx *idx, const char *sym_query, const ch
             if (strcmp(sym, sym_query) == 0) sc += 3000;
             else if (strcasecmp(sym, sym_query) == 0) sc += 2200;
             else if (m == sym) sc += 900;
+            else {
+                const char *dot = strrchr(sym, '.'); /* `Class.method` asked for as `method` */
+                if (dot && strcmp(dot + 1, sym_query) == 0) sc += 2850;
+                else if (dot && strcasecmp(dot + 1, sym_query) == 0) sc += 2100;
+                else if (dot && m == dot + 1) sc += 850;
+            }
 
             /* Prefer implementation files over tests/headers when tied */
             if (strstr(path, "/tests/") || strstr(path, "test_")) sc -= 180;
@@ -640,6 +592,8 @@ static int find_symbols(const MappedSymIdx *idx, const char *sym_query, const ch
             const char *sym = idx->strs + sr->sym_off;
             const char *path = idx->strs + sr->path_off;
             if (file_filter && file_filter[0] && !ci_strstr(path, file_filter)) continue;
+            const char *dot = strrchr(sym, '.');
+            if (dot && strcasecmp(sym, sym_query) != 0) sym = dot + 1;
             if (strcmp(sym, sym_query) == 0 || strcasecmp(sym, sym_query) == 0) {
                 cands[n_cands].id = id;
                 cands[n_cands].score = (strcmp(sym, sym_query) == 0) ? 4000 : 3000;
@@ -679,16 +633,20 @@ static int resolve_symbols_lazy(MappedSymIdx *idx, bool *idx_ok, bool *rebuilt_o
     return nm;
 }
 
-typedef struct {
-    uint32_t line;
-    uint8_t kind;
-    const char *sym;
-    const char *sig;
-} FileSymEntry;
-
-static int cmp_filesym_line(const void *a, const void *b) {
-    const FileSymEntry *fa = (const FileSymEntry *)a, *fb = (const FileSymEntry *)b;
-    return (fa->line > fb->line) - (fa->line < fb->line);
+/* `Type::method` is stored as `Type.method`; a C++ definition outside its class as `method`. */
+static int resolve_spelled(MappedSymIdx *idx, bool *idx_ok, bool *rebuilt_once,
+                           const char *argv0, char roots[][PATH_MAX], int n_roots,
+                           const char *sym_query, const char *file_filter,
+                           SymMatch *out, int max_out) {
+    char dotted[256];
+    const char *sep = strstr(sym_query, "::");
+    if (sep) {
+        snprintf(dotted, sizeof(dotted), "%.*s.%s", (int)(sep - sym_query > 200 ? 200 : sep - sym_query), sym_query, sep + 2);
+        int nm = resolve_symbols_lazy(idx, idx_ok, rebuilt_once, argv0, roots, n_roots, dotted, file_filter, out, max_out);
+        if (nm > 0) return nm;
+        while ((sep = strstr(sym_query, "::")) != NULL) sym_query = sep + 2;
+    }
+    return resolve_symbols_lazy(idx, idx_ok, rebuilt_once, argv0, roots, n_roots, sym_query, file_filter, out, max_out);
 }
 
 static bool resolve_existing_file(const char *spec, char *resolved, size_t cap) {
@@ -705,7 +663,7 @@ static bool resolve_existing_file(const char *spec, char *resolved, size_t cap) 
 }
 
 /* Mode 4: File Structural Skeleton (-s / --skeleton) */
-static int run_skeleton_mode(const MappedSymIdx *idx, const char *file_arg) {
+static int run_skeleton_mode(const char *file_arg) {
     char full_path[PATH_MAX];
     if (!resolve_existing_file(file_arg, full_path, sizeof(full_path))) {
         fprintf(stderr, "hslice: file not found: %s\nFIX: run `hfind %s` to get exact path.\n",
@@ -734,33 +692,14 @@ static int run_skeleton_mode(const MappedSymIdx *idx, const char *file_arg) {
         }
     }
 
-    /* Gather symbols in this file from hsym.idx */
-    FileSymEntry *entries = malloc(2048 * sizeof(FileSymEntry));
-    int n_ent = 0;
-    if (idx && idx->hdr) {
-        for (uint32_t i = 0; i < idx->hdr->num_recs && n_ent < 2048; i++) {
-            const SymRec *sr = &idx->syms[i];
-            if (strcmp(idx->strs + sr->path_off, full_path) == 0) {
-                entries[n_ent].line = sr->line;
-                entries[n_ent].kind = sr->kind;
-                entries[n_ent].sym = idx->strs + sr->sym_off;
-                entries[n_ent].sig = idx->strs + sr->sig_off;
-                n_ent++;
-            }
-        }
-    }
-
-    if (n_ent > 0) {
-        qsort(entries, (size_t)n_ent, sizeof(FileSymEntry), cmp_filesym_line);
-        printf("SYMBOLS (%d):\n", n_ent);
-        for (int i = 0; i < n_ent; i++) {
-            int s_ln = 0, e_ln = 0;
-            compute_symbol_bounds(&fl, lang, (int)entries[i].line, &s_ln, &e_ln);
-            const char *kn = (entries[i].kind < 9) ? KIND_NAMES[entries[i].kind] : "sym";
-            printf("  %4d-%-4d [%s] %s\n", s_ln, e_ln, kn, entries[i].sig);
+    if (fl.scan != SCAN_NONE) {
+        printf("SYMBOLS (%d):\n", fl.decls.len);
+        for (int i = 0; i < fl.decls.len; i++) {
+            const Decl *d = &fl.decls.items[i];
+            printf("  %4d-%-4d [%s] %s\n", leading_comments(&fl, d->start_line), d->end_line, KIND_NAMES[d->kind], d->sig);
         }
     } else {
-        /* Fallback line-scan if file wasn't in indexed roots */
+        /* No scanner for this language */
         printf("OUTLINE:\n");
         for (int i = 0; i < fl.count; i++) {
             const char *s = fl.lines[i];
@@ -777,7 +716,6 @@ static int run_skeleton_mode(const MappedSymIdx *idx, const char *file_arg) {
         }
     }
 
-    free(entries);
     free_file_lines(&fl);
     return 0;
 }
@@ -812,40 +750,23 @@ static bool try_parse_file_spec(const char *arg, char *out_path, size_t cap,
     return true;
 }
 
-static void slice_enclosing_at_line(const MappedSymIdx *idx, const char *full_path,
-                                    int target_line, int max_lines) {
+static void slice_enclosing_at_line(const char *full_path, int target_line, int max_lines) {
     FileLines fl;
     if (!load_file_lines(full_path, &fl)) {
         fprintf(stderr, "hslice: cannot read %s\n", full_path);
         return;
     }
-    SliceLang lang = detect_lang(full_path);
-
-    /* Find closest symbol in full_path with line <= target_line */
-    uint32_t best_line = 0;
-    const SymRec *best_sr = NULL;
-    if (idx && idx->hdr) {
-        for (uint32_t i = 0; i < idx->hdr->num_recs; i++) {
-            const SymRec *sr = &idx->syms[i];
-            if (sr->line <= (uint32_t)target_line && sr->line > best_line &&
-                strcmp(idx->strs + sr->path_off, full_path) == 0) {
-                best_line = sr->line;
-                best_sr = sr;
-            }
-        }
+    const Decl *d = decl_at(&fl, target_line);
+    for (int i = 0; !d && i < fl.decls.len; i++) { /* a comment above a declaration belongs to it */
+        const Decl *c = &fl.decls.items[i];
+        if (target_line < c->start_line && target_line >= leading_comments(&fl, c->start_line)) d = c;
     }
-
-    if (best_sr) {
-        int s_ln = 0, e_ln = 0;
-        compute_symbol_bounds(&fl, lang, (int)best_sr->line, &s_ln, &e_ln);
-        if (target_line >= s_ln && target_line <= e_ln + 2) {
-            char tag[192];
-            const char *kn = (best_sr->kind < 9) ? KIND_NAMES[best_sr->kind] : "sym";
-            snprintf(tag, sizeof(tag), "%s %s @L%d", kn, idx->strs + best_sr->sym_off, target_line);
-            print_slice(&fl, full_path, s_ln, e_ln, tag, max_lines);
-            free_file_lines(&fl);
-            return;
-        }
+    if (d) {
+        char tag[320];
+        snprintf(tag, sizeof(tag), "%s %s @L%d", KIND_NAMES[d->kind], d->name, target_line);
+        print_slice(&fl, full_path, leading_comments(&fl, d->start_line), d->end_line, tag, max_lines);
+        free_file_lines(&fl);
+        return;
     }
 
     if (fl.count <= 0) {
@@ -876,6 +797,12 @@ static void run_xref_refs(const char *sym, const char *scope_dir, const char *de
 
     printf("=== REFS (%s in %s) ===\n", sym, dir);
     fflush(stdout);
+
+    const char *member = strpbrk(sym, ".:"); /* call sites name the method, not `Class.method` */
+    while (member && member[1]) {
+        sym = member + 1;
+        member = strpbrk(sym, ".:");
+    }
 
     int pipefd[2];
     if (pipe(pipefd) != 0) return;
@@ -1421,13 +1348,7 @@ int main(int argc, char **argv) {
     if (skeleton_mode) {
         int rc = 0;
         for (int i = 0; i < n_targets; i++) {
-            char skel_path[PATH_MAX];
-            if (idx_ok && !rebuilt_once &&
-                resolve_existing_file(targets[i], skel_path, sizeof(skel_path)) &&
-                file_is_stale(&idx, skel_path)) {
-                refresh_sym_index(&idx, &idx_ok, &rebuilt_once, argv[0], roots, n_roots);
-            }
-            rc |= run_skeleton_mode(idx_ok ? &idx : NULL, targets[i]);
+            rc |= run_skeleton_mode(targets[i]);
         }
         close_sym_index(&idx);
         return rc;
@@ -1438,7 +1359,7 @@ int main(int argc, char **argv) {
         const char *scope_dir = (n_targets >= 2) ? targets[1] : NULL;
         const char *default_root = (n_roots > 0) ? roots[0] : ".";
         SymMatch matches[2];
-        int nm = resolve_symbols_lazy(&idx, &idx_ok, &rebuilt_once, argv[0],
+        int nm = resolve_spelled(&idx, &idx_ok, &rebuilt_once, argv[0],
                                       roots, n_roots, sym, file_filter, matches, 2);
         if (nm == 0) {
             fprintf(stderr, "hslice: 0 symbol definitions for \"%s\".\n"
@@ -1482,20 +1403,14 @@ int main(int argc, char **argv) {
                     exit_rc = 1;
                 }
             } else {
-                if (idx_ok && !rebuilt_once && file_is_stale(&idx, fpath)) {
-                    refresh_sym_index(&idx, &idx_ok, &rebuilt_once, argv[0], roots, n_roots);
-                }
-                slice_enclosing_at_line(idx_ok ? &idx : NULL, fpath, l1, max_lines);
+                slice_enclosing_at_line(fpath, l1, max_lines);
             }
             continue;
         }
 
         /* Check if user passed bare file path without :line -> show skeleton */
         if (resolve_existing_file(targets[t], fpath, sizeof(fpath))) {
-            if (idx_ok && !rebuilt_once && file_is_stale(&idx, fpath)) {
-                refresh_sym_index(&idx, &idx_ok, &rebuilt_once, argv[0], roots, n_roots);
-            }
-            run_skeleton_mode(idx_ok ? &idx : NULL, fpath);
+            run_skeleton_mode(fpath);
             continue;
         }
 
@@ -1507,7 +1422,7 @@ int main(int argc, char **argv) {
         }
 
         SymMatch matches[10];
-        int nm = resolve_symbols_lazy(&idx, &idx_ok, &rebuilt_once, argv[0],
+        int nm = resolve_spelled(&idx, &idx_ok, &rebuilt_once, argv[0],
                                       roots, n_roots, targets[t], file_filter, matches, top_defs);
         if (nm == 0) {
             fprintf(stderr, "hslice: 0 symbol definitions matched \"%s\"%s%s.\n"

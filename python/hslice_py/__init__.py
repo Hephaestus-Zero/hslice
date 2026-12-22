@@ -11,7 +11,6 @@ import subprocess
 import sys
 
 __version__ = "0.2.0"
-_SOURCES = ("hslice_common.h", "hfind.c", "hslice.c")
 
 
 def _locate_csrc() -> Path:
@@ -28,8 +27,8 @@ def _locate_csrc() -> Path:
 def _source_digest(src_dir: Path) -> str:
     h = hashlib.sha256()
     h.update(f"{sys.platform}:{platform.machine()}:".encode())
-    for name in _SOURCES:
-        h.update((src_dir / name).read_bytes())
+    for src in sorted(p for p in src_dir.iterdir() if p.suffix in {".c", ".h"}):
+        h.update(src.read_bytes())
     return h.hexdigest()[:16]
 
 
