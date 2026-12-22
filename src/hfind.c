@@ -15,13 +15,14 @@
  *        ln -sf hfind hsearch
  */
 #include "hslice_common.h"
+#include "scan.h"
 #include <dirent.h>
 #include <sys/mman.h>
 #include <time.h>
 
 #define HFIND_MAGIC 0x48464E44U /* "HFND" */
 #define HSYM_MAGIC  0x4853594DU /* "HSYM" */
-#define IDX_VERSION 2U
+#define IDX_VERSION 3U
 #define ALPHA_BITS  6U
 #define NUM_TRIGRAMS (1U << (ALPHA_BITS * 3U)) /* 262,144 direct-mapped buckets */
 #define MAX_QUERY_TRIS 128
@@ -345,239 +346,9 @@ static int build_path_index(const char *idx_path, char roots[][PATH_MAX], int n_
 
 /* ==================== STRUCTURAL SYMBOL INDEXER (`hsearch`) ==================== */
 
-typedef enum {
-    LANG_NONE = 0,
-    LANG_PY,
-    LANG_C,
-    LANG_RS,
-    LANG_TS,
-    LANG_GO
-} SrcLang;
-
-static SrcLang detect_lang(const char *name) {
-    if (strstr(name, ".min.") || strstr(name, ".bundle.")) return LANG_NONE;
-    const char *dot = strrchr(name, '.');
-    if (!dot) return LANG_NONE;
-    if (strcmp(dot, ".py") == 0 || strcmp(dot, ".pyi") == 0) return LANG_PY;
-    if (strcmp(dot, ".c") == 0 || strcmp(dot, ".h") == 0 ||
-        strcmp(dot, ".cc") == 0 || strcmp(dot, ".cpp") == 0 ||
-        strcmp(dot, ".hpp") == 0 || strcmp(dot, ".cxx") == 0 ||
-        strcmp(dot, ".hxx") == 0)
-        return LANG_C;
-    if (strcmp(dot, ".rs") == 0) return LANG_RS;
-    if (strcmp(dot, ".ts") == 0 || strcmp(dot, ".tsx") == 0 ||
-        strcmp(dot, ".js") == 0 || strcmp(dot, ".jsx") == 0 ||
-        strcmp(dot, ".mjs") == 0 || strcmp(dot, ".cjs") == 0)
-        return LANG_TS;
-    if (strcmp(dot, ".go") == 0) return LANG_GO;
-    return LANG_NONE;
-}
-
-static inline bool is_ident_start(unsigned char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-}
-
-static inline bool is_ident_char(unsigned char c) {
-    return is_ident_start(c) || (c >= '0' && c <= '9');
-}
-
-static size_t read_ident(const char *p, char *out, size_t cap) {
-    if (!is_ident_start((unsigned char)p[0])) return 0;
-    size_t i = 0;
-    while (is_ident_char((unsigned char)p[i])) {
-        if (i + 1 < cap) out[i] = p[i];
-        i++;
-    }
-    size_t w = (i < cap) ? i : (cap - 1);
-    out[w] = '\0';
-    return i;
-}
-
-static const char *skip_ws(const char *p) {
-    while (*p == ' ' || *p == '\t') p++;
-    return p;
-}
-
-static bool match_kw(const char **pp, const char *kw) {
-    size_t kl = strlen(kw);
-    if (strncmp(*pp, kw, kl) == 0 && !is_ident_char((unsigned char)(*pp)[kl])) {
-        *pp = skip_ws(*pp + kl);
-        return true;
-    }
-    return false;
-}
-
-static bool is_c_control_kw(const char *id) {
-    static const char *const kws[] = {
-        "if", "for", "while", "switch", "return", "sizeof", "typeof",
-        "alignof", "__attribute__", "__attribute", "defined", "else", "do", NULL
-    };
-    for (int i = 0; kws[i]; i++) {
-        if (strcmp(id, kws[i]) == 0) return true;
-    }
-    return false;
-}
-
-static bool extract_symbol_on_line(SrcLang lang, const char *raw_line,
-                                   char *sym_out, size_t sym_cap, SymKind *kind_out) {
-    int indent = 0;
-    const char *p = raw_line;
-    while (*p == ' ' || *p == '\t') {
-        indent += (*p == '\t') ? 4 : 1;
-        p++;
-    }
-    if (*p == '\0' || *p == '\n' || *p == '\r') return false;
-
-    if (lang == LANG_PY) {
-        if (indent > 8 || *p == '#') return false;
-        if (match_kw(&p, "async")) {
-            if (match_kw(&p, "def")) {
-                *kind_out = SK_FN;
-                return read_ident(p, sym_out, sym_cap) >= 2;
-            }
-            return false;
-        }
-        if (match_kw(&p, "def")) {
-            *kind_out = SK_FN;
-            return read_ident(p, sym_out, sym_cap) >= 2;
-        }
-        if (match_kw(&p, "class")) {
-            *kind_out = SK_CLASS;
-            return read_ident(p, sym_out, sym_cap) >= 2;
-        }
-        return false;
-    }
-
-    if (lang == LANG_RS) {
-        if (indent > 8 || strncmp(p, "//", 2) == 0) return false;
-        if (strncmp(p, "pub", 3) == 0 && (p[3] == ' ' || p[3] == '(')) {
-            p += 3;
-            if (*p == '(') {
-                const char *rp = strchr(p, ')');
-                if (rp) p = rp + 1;
-            }
-            p = skip_ws(p);
-        }
-        (void)match_kw(&p, "async");
-        (void)match_kw(&p, "unsafe");
-        (void)match_kw(&p, "const");
-        if (match_kw(&p, "fn")) { *kind_out = SK_FN; return read_ident(p, sym_out, sym_cap) >= 2; }
-        if (match_kw(&p, "struct")) { *kind_out = SK_STRUCT; return read_ident(p, sym_out, sym_cap) >= 2; }
-        if (match_kw(&p, "enum")) { *kind_out = SK_ENUM; return read_ident(p, sym_out, sym_cap) >= 2; }
-        if (match_kw(&p, "trait")) { *kind_out = SK_TRAIT; return read_ident(p, sym_out, sym_cap) >= 2; }
-        if (match_kw(&p, "type")) { *kind_out = SK_TYPE; return read_ident(p, sym_out, sym_cap) >= 2; }
-        return false;
-    }
-
-    if (lang == LANG_TS) {
-        if (indent > 4 || strncmp(p, "//", 2) == 0 || *p == '*') return false;
-        bool exported = match_kw(&p, "export");
-        (void)match_kw(&p, "default");
-        (void)match_kw(&p, "declare");
-        (void)match_kw(&p, "async");
-        if (match_kw(&p, "function")) {
-            if (*p == '*') p = skip_ws(p + 1);
-            *kind_out = SK_FN;
-            return read_ident(p, sym_out, sym_cap) >= 2;
-        }
-        if (match_kw(&p, "class") || (match_kw(&p, "abstract") && match_kw(&p, "class"))) {
-            *kind_out = SK_CLASS;
-            return read_ident(p, sym_out, sym_cap) >= 2;
-        }
-        if (match_kw(&p, "interface")) { *kind_out = SK_IFACE; return read_ident(p, sym_out, sym_cap) >= 2; }
-        if (match_kw(&p, "type")) { *kind_out = SK_TYPE; return read_ident(p, sym_out, sym_cap) >= 2; }
-        if (match_kw(&p, "enum")) { *kind_out = SK_ENUM; return read_ident(p, sym_out, sym_cap) >= 2; }
-        if (exported && (match_kw(&p, "const") || match_kw(&p, "let"))) {
-            *kind_out = SK_CONST;
-            return read_ident(p, sym_out, sym_cap) >= 2;
-        }
-        return false;
-    }
-
-    if (lang == LANG_GO) {
-        if (indent > 0 || strncmp(p, "//", 2) == 0) return false;
-        if (match_kw(&p, "func")) {
-            if (*p == '(') {
-                const char *rp = strchr(p, ')');
-                if (!rp) return false;
-                p = skip_ws(rp + 1);
-            }
-            *kind_out = SK_FN;
-            return read_ident(p, sym_out, sym_cap) >= 2;
-        }
-        if (match_kw(&p, "type")) {
-            size_t il = read_ident(p, sym_out, sym_cap);
-            if (il < 2) return false;
-            p = skip_ws(p + il);
-            if (strncmp(p, "interface", 9) == 0) *kind_out = SK_IFACE;
-            else if (strncmp(p, "struct", 6) == 0) *kind_out = SK_STRUCT;
-            else *kind_out = SK_TYPE;
-            return true;
-        }
-        return false;
-    }
-
-    if (lang == LANG_C) {
-        if (*p == '#' && indent == 0) {
-            p = skip_ws(p + 1);
-            if (match_kw(&p, "define")) {
-                size_t il = read_ident(p, sym_out, sym_cap);
-                if (il >= 3 && p[il] == '(') {
-                    *kind_out = SK_MACRO;
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (indent > 0 || strncmp(p, "//", 2) == 0 || strncmp(p, "/*", 2) == 0 || *p == '*')
-            return false;
-
-        if (match_kw(&p, "struct")) {
-            size_t il = read_ident(p, sym_out, sym_cap);
-            if (il >= 2 && strchr(p + il, '{') && !strchr(p + il, ';')) {
-                *kind_out = SK_STRUCT;
-                return true;
-            }
-            return false;
-        }
-        if (match_kw(&p, "typedef")) {
-            const char *semi = strchr(p, ';');
-            if (semi && !strchr(p, '(')) {
-                const char *q = semi;
-                while (q > p && (q[-1] == ' ' || q[-1] == '\t')) q--;
-                const char *id_end = q;
-                while (q > p && is_ident_char((unsigned char)q[-1])) q--;
-                if (id_end > q && is_ident_start((unsigned char)*q)) {
-                    size_t il = (size_t)(id_end - q);
-                    if (il >= 2 && il < sym_cap) {
-                        memcpy(sym_out, q, il);
-                        sym_out[il] = '\0';
-                        *kind_out = SK_TYPE;
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-
-        /* Top-level C/C++ function definition: `<ret_type> <name>(...` without `;` */
-        const char *lp = strchr(p, '(');
-        if (!lp || lp == p || strchr(p, ';') || strchr(p, '=')) return false;
-        const char *q = lp;
-        while (q > p && (q[-1] == ' ' || q[-1] == '\t')) q--;
-        const char *id_end = q;
-        while (q > p && is_ident_char((unsigned char)q[-1])) q--;
-        if (q == p || id_end <= q || !is_ident_start((unsigned char)*q)) return false;
-        size_t il = (size_t)(id_end - q);
-        if (il < 2 || il >= sym_cap) return false;
-        memcpy(sym_out, q, il);
-        sym_out[il] = '\0';
-        if (is_c_control_kw(sym_out)) return false;
-        *kind_out = SK_FN;
-        return true;
-    }
-
-    return false;
+static ScanLang detect_lang(const char *name) {
+    if (strstr(name, ".min.") || strstr(name, ".bundle.")) return SCAN_NONE;
+    return scan_lang(name);
 }
 
 typedef struct {
@@ -592,7 +363,7 @@ typedef struct {
     uint64_t max_mtime;
 } SymBuilder;
 
-static void scan_source_file(SymBuilder *sb, const char *path, SrcLang lang) {
+static void scan_source_file(SymBuilder *sb, const char *path, ScanLang lang) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
     struct stat st;
@@ -614,60 +385,37 @@ static void scan_source_file(SymBuilder *sb, const char *path, SrcLang lang) {
     if (rd <= 0) return;
     sb->fbuf[rd] = '\0';
 
-    bool path_stored = false;
-    uint32_t path_off = 0;
+    DeclVec ds = {0};
+    scan_decls(lang, sb->fbuf, (size_t)rd, &ds);
+    if (ds.len == 0) {
+        free(ds.items);
+        return;
+    }
     size_t plen = strlen(path);
     const char *slash = strrchr(path, '/');
     uint16_t base_off = slash ? (uint16_t)((slash - path) + 1) : 0;
-    const char *base_str = path + base_off;
-    size_t base_len = plen - base_off;
+    uint32_t path_off = append_str(&sb->strs, &sb->strs_len, &sb->strs_cap, path, plen);
 
-    uint32_t lineno = 0;
-    char *cur = sb->fbuf;
-    char sym[128], sig[160];
-    while (cur && *cur) {
-        lineno++;
-        char *nl = strchr(cur, '\n');
-        if (nl) *nl = '\0';
-
-        SymKind kind = SK_FN;
-        if (extract_symbol_on_line(lang, cur, sym, sizeof(sym), &kind)) {
-            if (!path_stored) {
-                path_off = append_str(&sb->strs, &sb->strs_len, &sb->strs_cap, path, plen);
-                path_stored = true;
-            }
-            const char *trimmed = skip_ws(cur);
-            size_t sl = strlen(trimmed);
-            while (sl > 0 && (trimmed[sl - 1] == '\r' || trimmed[sl - 1] == ' ' || trimmed[sl - 1] == '\t'))
-                sl--;
-            if (sl >= sizeof(sig)) sl = sizeof(sig) - 1;
-            memcpy(sig, trimmed, sl);
-            sig[sl] = '\0';
-
-            if (sb->recs_len == sb->recs_cap) {
-                sb->recs_cap = sb->recs_cap ? sb->recs_cap * 2 : 32768;
-                sb->recs = realloc(sb->recs, (size_t)sb->recs_cap * sizeof(SymRec));
-            }
-            uint32_t rid = sb->recs_len++;
-            size_t symlen = strlen(sym);
-            if (symlen > 250) symlen = 250;
-
-            sb->recs[rid].path_off = path_off;
-            sb->recs[rid].sym_off = append_str(&sb->strs, &sb->strs_len, &sb->strs_cap, sym, symlen);
-            sb->recs[rid].sig_off = append_str(&sb->strs, &sb->strs_len, &sb->strs_cap, sig, sl);
-            sb->recs[rid].line = lineno;
-            sb->recs[rid].base_off = base_off;
-            sb->recs[rid].sym_len = (uint8_t)symlen;
-            sb->recs[rid].kind = (uint8_t)kind;
-
-            uint32_t stamp = rid + 1;
-            count_tris_for_str(sb->tri_counts, sb->seen_stamp, stamp, sym, symlen);
-            count_tris_for_str(sb->tri_counts, sb->seen_stamp, stamp, base_str, base_len);
+    for (int i = 0; i < ds.len; i++) {
+        const Decl *d = &ds.items[i];
+        size_t symlen = strlen(d->name);
+        if (symlen > 250) continue;
+        if (sb->recs_len == sb->recs_cap) {
+            sb->recs_cap = sb->recs_cap ? sb->recs_cap * 2 : 32768;
+            sb->recs = realloc(sb->recs, (size_t)sb->recs_cap * sizeof(SymRec));
         }
-
-        if (!nl) break;
-        cur = nl + 1;
+        uint32_t rid = sb->recs_len++;
+        sb->recs[rid].path_off = path_off;
+        sb->recs[rid].sym_off = append_str(&sb->strs, &sb->strs_len, &sb->strs_cap, d->name, symlen);
+        sb->recs[rid].sig_off = append_str(&sb->strs, &sb->strs_len, &sb->strs_cap, d->sig, strlen(d->sig));
+        sb->recs[rid].line = (uint32_t)d->def_line;
+        sb->recs[rid].base_off = base_off;
+        sb->recs[rid].sym_len = (uint8_t)symlen;
+        sb->recs[rid].kind = (uint8_t)d->kind;
+        count_tris_for_str(sb->tri_counts, sb->seen_stamp, rid + 1, d->name, symlen);
+        count_tris_for_str(sb->tri_counts, sb->seen_stamp, rid + 1, path + base_off, plen - base_off);
     }
+    free(ds.items);
 }
 
 static void walk_symbols(SymBuilder *sb, const char *dir, int depth) {
@@ -703,8 +451,8 @@ static void walk_symbols(SymBuilder *sb, const char *dir, int depth) {
             if (flat_target || is_virtualenv_dir(child)) continue;
             walk_symbols(sb, child, depth + 1);
         } else if (dt == DT_REG) {
-            SrcLang lang = detect_lang(de->d_name);
-            if (lang != LANG_NONE && ++src_in_dir <= 8192) {
+            ScanLang lang = detect_lang(de->d_name);
+            if (lang != SCAN_NONE && ++src_in_dir <= 8192) {
                 scan_source_file(sb, child, lang);
             }
         }
@@ -894,6 +642,9 @@ static int score_symbol(const char *sym, uint8_t sym_len, const char *path, uint
                 if ((size_t)sym_len == tlens[i]) {
                     total += (strcmp(sym, toks[i]) == 0) ? 1200 : 900;
                 }
+            } else if (m_sym[-1] == '.') { /* the method in `Class.method` */
+                total += 400;
+                if (strlen(m_sym) == tlens[i]) total += (strcmp(m_sym, toks[i]) == 0) ? 1100 : 800;
             } else if (m_sym[-1] == '_') {
                 total += 220;
             }

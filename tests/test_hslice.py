@@ -289,7 +289,7 @@ class TestHSliceEngine(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            m_py_init = re.search(r"=== .+?:(\d+)-(\d+) \[fn route_payment\] ===", py_init.stdout)
+            m_py_init = re.search(r"=== .+?:(\d+)-(\d+) \[fn OrderRouter\.route_payment\] ===", py_init.stdout)
             self.assertIsNotNone(m_py_init)
             orig_py_start, orig_py_end = int(m_py_init.group(1)), int(m_py_init.group(2))
 
@@ -328,7 +328,7 @@ class TestHSliceEngine(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            m_py_shift = re.search(r"=== .+?:(\d+)-(\d+) \[fn route_payment\] ===", py_shifted.stdout)
+            m_py_shift = re.search(r"=== .+?:(\d+)-(\d+) \[fn OrderRouter\.route_payment\] ===", py_shifted.stdout)
             self.assertIsNotNone(m_py_shift)
             self.assertEqual(int(m_py_shift.group(1)), orig_py_start + 12)
             self.assertEqual(int(m_py_shift.group(2)), orig_py_end + 12)
@@ -538,6 +538,31 @@ class TestHSliceEngine(unittest.TestCase):
             m1 = re.search(r"=== .+?:(\d+)-(\d+) \[fn compute_packet_crc\] ===", subsec_res.stdout)
             self.assertIsNotNone(m1)
             self.assertEqual(int(m1.group(1)), orig_start + 3)
+
+
+    def test_09_shared_scanners_cover_nested_and_qualified_names(self) -> None:
+        with tempfile.TemporaryDirectory() as cache_dir, tempfile.TemporaryDirectory() as repo:
+            root = Path(repo)
+            (root / ".git").mkdir()
+            (root / "a.rs").write_text(
+                "pub struct Frame;\nimpl Frame {\n    pub fn decode<'a>(&'a self) -> char {\n        '}'\n    }\n}\n"
+            )
+            (root / "b.cpp").write_text("int W::perim(int b)\n{\n    return b;\n}\n")
+            (root / "c.ts").write_text("export const pick = (a: string) => {\n  return a.replace(/}/g, `${a}}`);\n};\n")
+            (root / "run").write_text("#!/usr/bin/env bash\ndeploy() {\n  cat <<EOF\n}\nEOF\n}\n")
+            env = dict(os.environ, HSLICE_CACHE_DIR=cache_dir)
+
+            def span(*args: str) -> str:
+                out = subprocess.run([str(HSLICE_BIN), "--root", repo, *args], env=env, capture_output=True, text=True)
+                m = re.search(r"/([\w.]+:\d+-\d+) \[([^\]]+)\] ===", out.stdout)
+                self.assertIsNotNone(m, f"{args}: {out.stdout}{out.stderr}")
+                return f"{m.group(1)} {m.group(2)}"
+
+            self.assertEqual(span("decode"), "a.rs:3-5 fn Frame.decode")
+            self.assertEqual(span("Frame::decode"), "a.rs:3-5 fn Frame.decode")
+            self.assertEqual(span("W::perim"), "b.cpp:1-4 fn perim")
+            self.assertEqual(span("pick"), "c.ts:1-3 fn pick")
+            self.assertEqual(span(f"{repo}/run:4"), "run:2-6 fn deploy @L4")
 
 
 if __name__ == "__main__":

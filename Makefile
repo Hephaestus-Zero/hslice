@@ -7,14 +7,16 @@ BINDIR   ?= $(PREFIX)/bin
 
 ALL_CFLAGS := -std=c11 $(CPPFLAGS) $(CFLAGS)
 
+HDRS := $(wildcard src/*.h)
+
 .PHONY: all install uninstall test clean
 
 all: hslice hfind hsearch
 
-hslice: src/hslice.c src/hslice_common.h
+hslice: src/hslice.c $(HDRS)
 	$(CC) $(ALL_CFLAGS) -o $@ src/hslice.c $(LDFLAGS)
 
-hfind: src/hfind.c src/hslice_common.h
+hfind: src/hfind.c $(HDRS)
 	$(CC) $(ALL_CFLAGS) -o $@ src/hfind.c $(LDFLAGS)
 
 hsearch: hfind

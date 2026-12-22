@@ -126,7 +126,7 @@ SYMBOLS (27):
 Coding agents edit files mid-session, shifting line numbers below each edit. Instead of running a background `inotify` / FSEvents daemon or requiring git hooks, `hslice` stores `built_epoch` inside the `hsym.idx` header and checks `stat().st_mtime > idx->built_epoch` on matched files at query time:
 
 - **Steady state (unchanged file):** One `stat()` syscall (~1 microsecond) confirms the matched file has not been modified since `built_epoch`. Zero rebuild overhead.
-- **After an edit or file move:** When a matched file is missing or has `st_mtime > built_epoch` (or when a newly added symbol is queried after a workspace edit), `hslice` runs a single-shot index rebuild in single-digit milliseconds and re-resolves exact line bounds automatically, without passing `-r`.
+- **After an edit or file move:** When a matched file is missing or has `st_mtime > built_epoch` (or when a newly added symbol is queried after a workspace edit), `hslice` runs a single-shot index rebuild (about 25 ms for a repository with 1,400 symbols) and re-resolves exact line bounds automatically, without passing `-r`.
 
 ## Measured Benchmark (Linux `x86_64`, 25-Run Median)
 
@@ -227,14 +227,14 @@ Repository-level skills (`.grok/skills/`) and `AGENTS.md` load only in trusted f
 - **Two-Pass Counting-Sort `mmap` 3-Gram Index:** `hfind` and `hsearch` pack 6-bit character trigrams into `262,144` direct-mapped buckets (`O(N)` build, galloping sorted posting-list intersection at query time), mapped directly via `mmap(PROT_READ)`.
 - **Zero-Daemon Lazy Freshness:** Checks `stat().st_mtime > built_epoch` on matched files and triggers a single-shot rebuild only when edited files outdate the cached `.idx`.
 - **Automatic Per-Workspace Scoping:** Discovers the enclosing `.git` repository root (or `$PWD`, overridden via `--root <dir1[:dir2]>` or `HSLICE_ROOTS`), storing hashed `.idx` caches per workspace under `$HSLICE_CACHE_DIR` / `$XDG_RUNTIME_DIR/hslice` / `/tmp/hslice-<uid>` so switching repositories never leaks cross-project symbols.
-- **Zero-Allocation Structural Slicer:** Language-aware boundary extraction handles Python indentation + `@decorators` + triple-quoted docstrings as well as brace-delimited C, C++, Rust, Go, JavaScript, TypeScript, and Java (ignoring braces inside comments and strings).
+- **One scanner for index and slices:** `hsearch` and `hslice` read declarations with the same C11 scanners (`src/scan*.h`), one per language: C/C++, TypeScript/JavaScript, Python, Rust, Go, shell and Lean. Strings, comments, raw strings, heredocs, regex and template literals are tokenized, so braces inside them never end a slice. Methods are stored as `Class.method` and found as `method`, `Class.method` or `Class::method`. Java slices use a line lexer and are not indexed.
 - **Resilient Cross-Reference Fallback:** `hslice -x` and `hsearch -g` invoke `rg` when available and fall back to POSIX `grep -rnE` on minimal Linux/macOS environments.
 
 ## Comparison with Alternatives
 
 | Tool | Runtime / Dependencies | Lookup Speed | Lazy Index Self-Healing | Structural Body Slicing | 1-Shot Def + Callers (`-x`) |
 |---|---|---|---|---|---|
-| **`hslice` (`+ hfind/hsearch`)** | Single C11 binary (`libc` only) | **~1.3 to 2.0 ms** | Yes (`stat` mtime, 0 daemons) | Yes (Py, C/C++, Rust, Go, TS/JS, Java) | Yes |
+| **`hslice` (`+ hfind/hsearch`)** | Single C11 binary (`libc` only) | **~1.3 to 2.0 ms** | Yes (`stat` mtime, 0 daemons) | Yes (Py, C/C++, Rust, Go, TS/JS, shell, Lean) | Yes |
 | `ripgrep` + manual `read` | Rust binary + extra agent turns | 10 to 40 ms | N/A (stateless scan) | Line match only (needs full file read) | Multiple calls |
 | `ctags` + `awk`/`sed` | External binary + custom scripts | 10 to 50 ms | Manual regen / git hooks | Header/tag start line only | No |
 | Tree-sitter / LSP MCP | Node/Python/LSP daemon (~100+ MB RAM) | 20 to 500 ms startup | Resident background daemon | Heavy AST server | Multi-step |
